@@ -924,7 +924,7 @@ See the [GreenLake webhooks documentation](https://developer.greenlake.hpe.com/d
 
 ## Register the webhook
 
-Register the webhook in **Manage Workspace → Automations → Webhooks** in the GreenLake console, or with the [HPE Compute Ops Management PowerShell library](https://github.com/jullienl/HPE-COM-PowerShell-Library):
+Register the webhook in **Manage Workspace → Automations → Webhooks** in the GreenLake console, or with the [HPE Compute Ops Management PowerShell library](https://github.com/jullienl/HPE-COM-PowerShell-Library). The examples below require `HPECOMCmdlets` 1.0.30 or later (`Update-Module HPECOMCmdlets`).
 
 ```powershell
 $Secret = Read-Host -AsSecureString "GreenLake webhook secret"
