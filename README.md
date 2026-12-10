@@ -672,18 +672,22 @@ is a supported pattern. It does not, by itself, reduce total message volume
 - **Independent failure domains.** A stuck target, a full spool, or an
   exhausted AI budget for one condition's deployment doesn't affect another.
 
-**What it costs:** each split-out deployment needs COM webhook filters covering
-both problems and recoveries for its monitored conditions, using a raise/clear
-pair or [one broader filter](com-event-core/README.md#one-webhook-for-multiple-conditions-and-both-states), its own
-container/process, and its own secrets, adding more moving parts to deploy
-and monitor than one deployment with several conditions enabled. For
-**Relay + Shim**, each split deployment also needs its **own queue**: a
-queue is drained by competing consumers, so pointing two differently
-configured shims at the *same* queue means each message is delivered to only
-one of them, silently dropping whichever condition that shim doesn't
-monitor. See [Multiple Shim consumers](com-event-relay/README.md#multiple-shim-consumers)
-for the underlying constraint. The **Bridge**'s spool is already local to
-each process, so this doesn't apply there.
+**What it costs:** each split-out deployment needs COM webhook subscriptions
+covering both problems and recoveries for its monitored conditions. Use one
+[broader filter](com-event-core/README.md#one-webhook-for-multiple-conditions-and-both-states)
+or multiple narrower filters, and route those subscriptions to the Relay for
+that workflow. Each workflow also needs its own container/process and secrets.
+For example, a health workflow can add `ilo_ai` and deliver to an ITSM target,
+while a separate power workflow sends chat notifications without AI enrichment.
+For **Relay + Shim**, each split workflow needs its **own Relay instance and
+queue**, because each Relay instance is configured to send to one queue. A
+Relay can receive multiple COM webhooks when they all feed that same workflow.
+Different workflows must use different Relay instances and queues; shims
+sharing one queue compete for messages rather than each receiving a copy, so
+one can consume and acknowledge a snapshot the other needed. See [Multiple
+Shim consumers](com-event-relay/README.md#multiple-shim-consumers) for the
+underlying constraint. The **Bridge**'s spool is already local to each process,
+so this doesn't apply there.
 
 **When one deployment is enough:** every monitored condition should go to
 the same target(s) and you don't need to isolate AI-enrichment latency.
