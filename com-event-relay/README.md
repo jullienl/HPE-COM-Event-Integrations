@@ -957,7 +957,21 @@ Add-HPEGLWebhookSubscription -WebhookName "COM Event Relay" `
   -EventFilter "category eq 'user_management'"
 ```
 
-The filter applies to the `category` field of the audit record, written without a `data/` prefix. Categories observed in audit events include `user_management`, `customer_management`, `session_management` and `unified_eventing`.
+The filter applies to the `category` field of the audit record, written without a `data/` prefix. Categories observed in audit events include `user_management`, `customer_management`, `session_management`, `credential_management` and `unified_eventing`.
+
+A sign-in and a sign-out are recorded in different categories:
+
+- A **sign-in** produces one `session_management` record (`Created Session successfully scoped for workspace…`) and two `customer_management` records (workspace loading). Filter on `session_management` to get one event per sign-in.
+- A **sign-out** produces one `user_management` record (`User … logged out`).
+- Each connection with the PowerShell library produces two `credential_management` records, because the library deletes and re-creates its temporary API credential (`GLP-COM_PS_Library_Temp_Credential_…`).
+
+To receive both sign-ins and sign-outs, combine the categories:
+
+```powershell
+Add-HPEGLWebhookSubscription -WebhookName "COM Event Relay" `
+  -EventType "Audit log created" `
+  -EventFilter "category eq 'session_management' or category eq 'user_management'"
+```
 
 A subscription cannot be edited. To change its filter, remove it with `Remove-HPEGLWebhookSubscription` and add it again.
 
