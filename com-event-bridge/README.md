@@ -865,13 +865,23 @@ For detailed server-health, power, connection, subscription, alert, raise, and c
 
 # Register a webhook in HPE GreenLake
 
-Set `GLP_WEBHOOK_SECRET` on the Bridge, then register the webhook in GreenLake with the public Bridge URL:
+Set `GLP_WEBHOOK_SECRET` on the Bridge, then register the webhook in **Manage Workspace → Automations → Webhooks** in the GreenLake console, or with the [HPE Compute Ops Management PowerShell library](https://github.com/jullienl/HPE-COM-PowerShell-Library) (`HPECOMCmdlets` 1.0.30 or later), using the public Bridge URL:
 
-```text
-https://com-bridge.example.com/glp/webhook
+```powershell
+$Secret = Read-Host -AsSecureString "GreenLake webhook secret"
+New-HPEGLWebhook -Name "COM Event Bridge" `
+  -Destination "https://com-bridge.example.com/glp/webhook" `
+  -Secret $Secret `
+  -AuthenticationType "No authentication"
+
+Add-HPEGLWebhookSubscription -WebhookName "COM Event Bridge" `
+  -EventType "Audit log created" `
+  -EventFilter "category eq 'session_management' or category eq 'user_management'"
 ```
 
-The GreenLake contract, the registration commands, the audit-log category filter and the way GreenLake events are delivered are the same as for the Relay. See [Register a webhook in HPE GreenLake](../com-event-relay/README.md#register-a-webhook-in-hpe-greenlake) in the Relay documentation.
+Use the same value as the Bridge's `GLP_WEBHOOK_SECRET`. Audit logs are high volume, so always filter them by category; see [Filter audit logs at the source](../com-event-relay/README.md#filter-audit-logs-at-the-source) for the categories and what each sign-in or sign-out produces.
+
+The GreenLake contract, the delivery rules and the way GreenLake events are delivered are the same as for the Relay. See [Register a webhook in HPE GreenLake](../com-event-relay/README.md#register-a-webhook-in-hpe-greenlake) in the Relay documentation.
 
 Bridge-specific points:
 
