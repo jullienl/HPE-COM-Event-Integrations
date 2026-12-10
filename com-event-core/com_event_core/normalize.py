@@ -17,6 +17,12 @@ payload's ``type`` field and currently understands:
 
 Anything else falls back to a best-effort generic mapping so no event is lost.
 
+HPE GreenLake (GLP) events arrive as CloudEvents 1.0 (``specversion`` set,
+``type`` starting with ``com.hpe.greenlake.``) and are mapped by
+`_normalize_glp`: audit-log records get a dedicated mapping, any other GLP type a
+generic CloudEvents one. GLP events are one-off facts, not problem/recovery
+pairs, so they carry ``severity=normal`` and never a ``clear``.
+
 Note on the type namespace: COM's ``eventFilter`` uses the short form
 (``type eq 'compute-ops/server'``) while the delivered payload's ``type`` is the
 long form (``compute-ops-mgmt/server``). We match on the suffix so both work.
@@ -81,7 +87,7 @@ class CanonicalEvent:
     raw: dict = field(default_factory=dict)
 
     # --- Lifecycle + enrichment (added for raise/clear support) ----------
-    #: 'server' | 'alert' | 'generic' — which COM resource type this came from.
+    #: 'server' | 'alert' | 'glp' | 'generic' — which resource type this came from.
     source_type: str = "generic"
     #: 'raise' (problem) or 'clear' (recovery/resolution).
     action: str = ACTION_RAISE
@@ -178,6 +184,8 @@ def normalize(payload: dict) -> list[CanonicalEvent]:
     ``SERVER_MONITORS``); ``.../alert`` and generic payloads yield a single event.
     """
     ptype = str(payload.get("type", "")).lower()
+    if payload.get("specversion") and ptype.startswith(_GLP_TYPE_PREFIX):
+        return [_normalize_glp(payload)]
     if ptype.endswith("/server"):
         return _normalize_server(payload)
     if ptype.endswith("/alert"):
@@ -459,4 +467,83 @@ def _normalize_generic(payload: dict) -> CanonicalEvent:
         resource_name=payload.get("name"),
         part_number=hw.get("productId") or part_number,
         category=str(payload.get("type", "")) or None,
+    )
+
+
+# --- HPE GreenLake (CloudEvents) ------------------------------------------
+_GLP_TYPE_PREFIX = "com.hpe.greenlake."
+_GLP_AUDIT_TYPE = "com.hpe.greenlake.audit-log.v1.logs.created"
+
+
+def _as_dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _normalize_glp(payload: dict) -> CanonicalEvent:
+    """Map a GreenLake CloudEvent. GLP retries redeliver the same ``id``, so
+    dedup keys on it and a redelivery is suppressed rather than re-posted."""
+    ce_type = str(payload.get("type", ""))
+    ce_id = str(payload.get("id", "") or "")
+    data = _as_dict(payload.get("data"))
+    correlation_key = f"glp:{ce_type}:{ce_id}"
+
+    if ce_type == _GLP_AUDIT_TYPE:
+        workspace = _as_dict(data.get("workspace"))
+        info = _as_dict(data.get("additional_info"))
+        workspace_id = workspace.get("id")
+        # GLP leaves workspace_name null in audit events; account_name carries it.
+        workspace_name = workspace.get("workspace_name") or info.get("account_name") or workspace_id
+        user = _as_dict(data.get("user")).get("username")
+        category = data.get("category")
+        text = str(data.get("description") or "").strip()
+        details = [
+            f"Workspace: {workspace_name}" if workspace_name else None,
+            f"User: {user}" if user else None,
+            f"Category: {category}" if category else None,
+            text or None,
+        ]
+        title = (text.splitlines()[0][:200] if text
+                 else f"GreenLake audit log ({category or 'uncategorized'})")
+        tags = {k: str(v) for k, v in (("workspace_id", workspace_id), ("audit_category", category)) if v}
+        return CanonicalEvent(
+            event_id=ce_id,
+            operation="Created",
+            title=title,
+            severity=SEVERITY_NORMAL,
+            resource_serial=workspace_id,
+            resource_model=None,
+            mgmt_url=None,
+            time_created=payload.get("time"),
+            tags=tags,
+            dedup_key=_dedup("glp", ce_id),
+            raw=payload,
+            source_type="glp",
+            action=ACTION_RAISE,
+            correlation_key=correlation_key,
+            resource_name=workspace_name,
+            description="\n".join(d for d in details if d) or None,
+            category=category or ce_type,
+        )
+
+    # Any other GLP type: name it from the type, e.g. "subscriptions: expiring-subscriptions".
+    parts = ce_type[len(_GLP_TYPE_PREFIX):].split(".")
+    label = f"{parts[0]}: {parts[-1]}" if len(parts) > 1 else (parts[0] or "event")
+    text = data.get("description") or data.get("message")
+    return CanonicalEvent(
+        event_id=ce_id,
+        operation=parts[-1] if parts else "",
+        title=f"GreenLake {label}",
+        severity=SEVERITY_NORMAL,
+        resource_serial=None,
+        resource_model=None,
+        mgmt_url=None,
+        time_created=payload.get("time"),
+        tags={},
+        dedup_key=_dedup("glp", ce_id),
+        raw=payload,
+        source_type="glp",
+        action=ACTION_RAISE,
+        correlation_key=correlation_key,
+        description=str(text) if text else None,
+        category=ce_type,
     )

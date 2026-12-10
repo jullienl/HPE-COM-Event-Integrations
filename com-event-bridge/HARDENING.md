@@ -34,8 +34,11 @@ guide covers them.
 
 COM will reject or misbehave against an untrusted certificate, so use a **CA-signed
 cert** (Let's Encrypt or your corporate CA). Terminate TLS in the reverse proxy
-([deploy/nginx/com-event-bridge.conf](deploy/nginx/com-event-bridge.conf)) and
-proxy plaintext to the app on `127.0.0.1:8080`.
+and proxy plaintext to the app: use
+[deploy/nginx/com-event-bridge-compose.conf](deploy/nginx/com-event-bridge-compose.conf)
+with the Compose stack (upstream `bridge:8080`), or
+[deploy/nginx/com-event-bridge.conf](deploy/nginx/com-event-bridge.conf) for nginx
+installed on the host (upstream `127.0.0.1:8080`).
 
 - TLS 1.2/1.3 only.
 - Send `Strict-Transport-Security`.

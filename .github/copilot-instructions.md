@@ -530,6 +530,16 @@ webhooks: Prerequisites + Getting Started Guide → "Status changes").
   idle window re-enters the same receiver ([servicebus.py](../com-event-relay/shim/core/queue/servicebus.py)).
   The SQS backend was already correct (long-poll inside `while True`). Rule: any
   new consumer backend must keep looping past an empty/idle receive.
+- **In Docker Compose, a proxy reaches another service by its service name, never
+  `127.0.0.1`.** Inside the nginx container, `127.0.0.1` is nginx itself, so an
+  upstream of `127.0.0.1:8080` returns `502` for every request even though both
+  containers are healthy. The bridge ships two nginx configs: `com-event-bridge-
+  compose.conf` (upstream `bridge:8080`, mounted by `docker-compose.yml`) and
+  `com-event-bridge.conf` (upstream `127.0.0.1:8080`, nginx on the host). Keep
+  their `location` blocks identical when adding a path (e.g. `/glp/webhook`).
+  Likewise, Compose-path commands can't `curl 127.0.0.1:8080` on the host (the
+  bridge is only `expose`d); use `docker compose exec bridge ...`. Validate a
+  proxy change with a request through it, not only `nginx -t`.
 - CI workflows live at repo-root `.github/workflows/`; shim/bridge builds also
   trigger on `com-event-core/**` changes.
 - **CI publishes images to GHCR only** (`ghcr.io/jullienl/com-event-{relay,shim,

@@ -1,13 +1,13 @@
 # com-event-core
 
-Shared event-processing and target-adapter package for **HPE Compute Ops Management (COM)** integrations.
+Shared event-processing and target-adapter package for **HPE Compute Ops Management (COM)** and **HPE GreenLake platform** event integrations.
 
 `com-event-core` is the single source of truth used by both deployment models in this repository:
 
 - [`com-event-relay`](../com-event-relay/) — cloud relay + durable queue + outbound-only on-prem shim
 - [`com-event-bridge`](../com-event-bridge/) — single-box receiver with optional on-disk spool
 
-It contains the COM event normalisation, `CanonicalEvent` model, de-duplication, raise/clear correlation, multi-target delivery logic, secrets helper, and all built-in target adapters.
+It contains the event normalisation for both sources (COM server and alert payloads, and GreenLake CloudEvents such as audit logs), the `CanonicalEvent` model, de-duplication, raise/clear correlation, multi-target delivery logic, the GreenLake webhook signature helpers, the secrets helper, and all built-in target adapters.
 
 > **Reference implementation**
 >
@@ -382,6 +382,11 @@ condition. Healthy conditions still produce clears on received snapshots;
 post-only chat targets may show `Resolved` messages, subject to de-duplication,
 even when another condition caused the update.
 
+You can also register multiple COM webhooks with narrower filters for
+different conditions or transitions. Point the subscriptions for a workflow
+to the same receiver; together, their filters must cover every condition that
+workflow enables and both its problem and recovery updates.
+
 ---
 
 # Server conditions
@@ -446,7 +451,9 @@ supported pattern, not a workaround.
   `SERVER_MONITORS` across deployments, each with its own `TARGETS` and
   adapter configuration, is the way to send `health` events to one
   destination and `power` events to another today, without waiting on
-  namespaced adapter configuration.
+  namespaced adapter configuration. For example, one deployment can use
+  `SERVER_MONITORS=health`, `ENRICHERS=ilo_ai`, and an ITSM target, while
+  another uses `SERVER_MONITORS=power` with a chat target and no enricher.
 - **No cross-condition noise on a shared post-only target.** Enabling only
   the condition(s) a given deployment should alert on means a `Resolved`
   message never appears for a healthy condition nobody asked that deployment
@@ -462,15 +469,15 @@ supported pattern, not a workaround.
   down target for one condition's deployment doesn't affect another
   condition's deployment.
 
-**What it costs:** each deployment needs COM webhook filters covering both
-problems and recoveries for the conditions it monitors (a raise/clear pair or
-one broader filter, as described above), its own
-container/process, its own dedup store, and its own secrets, adding more
-moving parts than a single deployment with several conditions enabled. For
-**Relay + Shim**, each split deployment also needs its **own queue**: a
-queue is drained by competing consumers, so two differently configured
-shims sharing one queue would each only see some of the messages, silently
-dropping whichever condition that particular shim isn't monitoring. See
+**What it costs:** each deployment needs COM webhook subscriptions covering
+both problems and recoveries for its monitored conditions (one broader filter
+or multiple narrower filters, as described above), its own container/process,
+dedup store, and secrets. For **Relay + Shim**, each split deployment needs
+its **own Relay instance and queue** because a Relay instance is configured
+for one queue. Multiple subscriptions for the same workflow can point to that
+Relay. A queue is drained by competing consumers, so two differently
+configured shims sharing one queue would each only see some of the messages,
+silently dropping whichever condition that particular shim isn't monitoring. See
 [Multiple Shim consumers](../com-event-relay/README.md#multiple-shim-consumers)
 for the underlying constraint.
 

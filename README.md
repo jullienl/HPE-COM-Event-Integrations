@@ -1,6 +1,15 @@
 # HPE COM Event Integrations
 
-Securely integrate **HPE Compute Ops Management (COM)** webhook events with **ITSM, ITOM, SIEM, SOAR, ChatOps, incident-response, and observability platforms** such as **HaloITSM**, **Jira Service Management, Splunk, Microsoft Sentinel, OBM, DataDog, Microsoft Teams, Slack, or any webhook-compatible target**.
+Securely integrate **HPE Compute Ops Management (COM)** and **HPE GreenLake platform** webhook events with **ITSM, ITOM, SIEM, SOAR, ChatOps, incident-response, and observability platforms** such as **HaloITSM**, **Jira Service Management, Splunk, Microsoft Sentinel, OBM, DataDog, Microsoft Teams, Slack, or any webhook-compatible target**.
+
+Two event sources are supported:
+
+| Source | Examples | Webhook path |
+|---|---|---|
+| **HPE Compute Ops Management** | Server health, power, connection and subscription changes, COM alerts | `/com/webhook` |
+| **HPE GreenLake platform** | Audit logs, expiring subscriptions, and other GreenLake CloudEvents | `/glp/webhook` |
+
+Each source keeps its own authentication contract, a shared-secret header for COM and an HMAC signature for GreenLake, and both feed the same normalization, de-duplication and delivery pipeline.
 
 The framework provides webhook validation, authentication, payload normalization, de-duplication, reliable delivery, raise/clear event correlation, and multiple deployment options, including an architecture that requires **no inbound network ports to be opened**.
 
@@ -13,7 +22,7 @@ Two deployment scenarios are available:
 
 <img src="docs/images/com-event-integration-2-scenarios-diagram.png" alt="Two COM integration deployment scenarios" width="1000" />
 
-The framework uses a shared `CanonicalEvent` model and a **rich, growing library of pluggable target adapters**: small, reusable components that translate normalized COM events into the API or webhook format expected by each destination. A single COM event can be **delivered simultaneously to multiple targets**, allowing the same event to trigger different workflows across ITSM, SIEM, monitoring, and collaboration platforms. COM-specific processing is implemented only once, while the same normalization, correlation, retry, and delivery logic is reused across all configured destinations. **New adapters can typically be added in minutes rather than days, with only a small amount of target-specific code.**
+The framework uses a shared `CanonicalEvent` model and a **rich, growing library of pluggable target adapters**: small, reusable components that translate normalized COM and GreenLake events into the API or webhook format expected by each destination. A single event can be **delivered simultaneously to multiple targets**, allowing the same event to trigger different workflows across ITSM, SIEM, monitoring, and collaboration platforms. Source-specific processing is implemented only once, while the same normalization, correlation, retry, and delivery logic is reused across all configured destinations. **New adapters can typically be added in minutes rather than days, with only a small amount of target-specific code.**
 
 It also brings **AI-assisted incident investigation and remediation** to those deliveries: an optional stage where an AI agent analyzes the collected hardware evidence for a COM event and produces a structured incident report, observed facts kept separate from hypothesis, a likely root cause, a confidence assessment, and recommended diagnostic and remediation steps, attached to the ticket or chat message **before it is even created**. This turns event-driven operations from "a server is unhealthy" into "here's what's likely wrong, how sure we are, and what to do next." See [AI-assisted incident investigation and remediation](#ai-assisted-incident-investigation-and-remediation).
 
@@ -22,7 +31,7 @@ It ships as **ready-to-run, multi-architecture container images** published to *
 
 > **Reference implementation**
 >
-> This repository provides open-source reference/sample implementations for HPE Compute Ops Management event integrations. It is **not an officially supported HPE product**. It is intended to demonstrate, accelerate, and simplify COM integration patterns and can be forked or adapted for specific environments.
+> This repository provides open-source reference/sample implementations for HPE Compute Ops Management and HPE GreenLake event integrations. It is **not an officially supported HPE product**. It is intended to demonstrate, accelerate, and simplify COM integration patterns and can be forked or adapted for specific environments.
 
 
 ---

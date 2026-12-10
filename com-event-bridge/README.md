@@ -4,6 +4,8 @@ A single-box, on-premises webhook bridge for **HPE Compute Ops Management (COM)*
 
 Use this deployment model when you can expose a public HTTPS endpoint that COM can reach and want the smallest infrastructure footprint.
 
+> **Event sources:** the Bridge receives **COM** events on `/com/webhook` and **HPE GreenLake platform** events, such as audit logs and expiring subscriptions, on `/glp/webhook`. Each path is enabled by its own secret, so one Bridge can serve COM, GreenLake, or both. See [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake).
+
 > **Reference implementation**
 >
 > This is an open-source reference/sample implementation. Review, validate, and harden it for your own environment before production use.
@@ -43,6 +45,7 @@ The Bridge is the **single-box alternative** to [`com-event-relay`](../com-event
 - [Target adapters](#target-adapters)
 - [Secrets management](#secrets-management)
 - [Register the webhook in COM](#register-the-webhook-in-com)
+- [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake)
 - [Production checklist](#production-checklist)
 - [Project layout](#project-layout)
 - [Relationship to com-event-core](#relationship-to-com-event-core)
@@ -399,6 +402,18 @@ The shared delivery semantics are implemented in [`com-event-core`](../com-event
 | `GET /healthz` | `200` |
 | `GET /readyz` | `200` ready / `503` if spool worker is unhealthy |
 
+HPE GreenLake requests on `/glp/webhook`:
+
+| Request | Response |
+|---|---|
+| `OPTIONS` rate-limit preflight | `200`, with `WebHook-Allowed-Rate` when `GLP_ALLOWED_RATE` is set |
+| Verification challenge | `200` + `{"verification": "<HMAC-SHA256(secret, challengeRequest)>"}` |
+| Event with a valid `HPE-Webhook-Signature` | `202` + `x-bridge-event-id` |
+| Missing or invalid signature | `401` — GreenLake disables the webhook immediately |
+| `sync` target unavailable, or `spool` backlog full | `503` — GreenLake retries the event |
+
+A path whose secret is not configured answers `404`.
+
 ---
 
 # Public edge and TLS
@@ -616,8 +631,10 @@ The repository includes a Compose stack with:
 Edit the server name in:
 
 ```text
-deploy/nginx/com-event-bridge.conf
+deploy/nginx/com-event-bridge-compose.conf
 ```
+
+The Compose stack uses this variant, which proxies to the `bridge` service by name. `deploy/nginx/com-event-bridge.conf` is for nginx installed directly on the host.
 
 Bootstrap the certificate as described in [`HARDENING.md`](HARDENING.md), then:
 
@@ -644,8 +661,11 @@ Target-specific adapter credentials and mappings are documented centrally in:
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
-| `COM_SHARED_SECRET` | Yes | — | Secret COM sends with every event |
-| `SHARED_SECRET_HEADER` | No | `x-shim-secret` | Header carrying the shared secret |
+| `COM_SHARED_SECRET` | One of the two secrets | — | Secret COM sends with every event. Enables `/com/webhook` |
+| `GLP_WEBHOOK_SECRET` | One of the two secrets | — | HPE GreenLake webhook secret. Enables `/glp/webhook` |
+| `GLP_WEBHOOK_SECRET_2` | No | — | Optional extra secret accepted for event signatures only (not the verification challenge). Rarely needed; see [Rotate the GreenLake secret without downtime](../com-event-relay/README.md#rotate-the-greenlake-secret-without-downtime) |
+| `GLP_ALLOWED_RATE` | No | unset | `WebHook-Allowed-Rate` returned to GreenLake: events per minute, or `*`. See [Rate limit negotiation](../com-event-relay/README.md#rate-limit-negotiation-options-preflight) |
+| `SHARED_SECRET_HEADER` | No | `x-shim-secret` | Header carrying the COM shared secret |
 | `MAX_BODY_BYTES` | No | `262144` | Maximum request body (256 KB) |
 | `DELIVERY_MODE` | No | `spool` | `spool` (durable) or `sync` (best-effort) |
 | `SPOOL_PATH` | Yes in spool mode | `/data/spool.db` | Persistent SQLite spool path (container default; must be on durable storage) |
@@ -843,6 +863,24 @@ For detailed server-health, power, connection, subscription, alert, raise, and c
 
 ---
 
+# Register a webhook in HPE GreenLake
+
+Set `GLP_WEBHOOK_SECRET` on the Bridge, then register the webhook in GreenLake with the public Bridge URL:
+
+```text
+https://com-bridge.example.com/glp/webhook
+```
+
+The GreenLake contract, the registration commands, the audit-log category filter and the way GreenLake events are delivered are the same as for the Relay. See [Register a webhook in HPE GreenLake](../com-event-relay/README.md#register-a-webhook-in-hpe-greenlake) in the Relay documentation.
+
+Bridge-specific points:
+
+- **Reverse proxy:** forward `/glp/webhook` to the Bridge, as the provided nginx configurations do ([Compose](deploy/nginx/com-event-bridge-compose.conf), [host](deploy/nginx/com-event-bridge.conf)). GreenLake requires a publicly signed certificate, the same as COM.
+- **Delivery mode:** unlike COM, GreenLake retries a `503` up to 20 times over 12 hours, so a full spool or an unavailable target in `sync` mode delays the event rather than losing it. Use `spool` mode anyway: it acknowledges GreenLake immediately and keeps the webhook healthy.
+- **Source addresses:** GreenLake publishes the egress IP addresses used for webhook delivery in its [webhooks FAQ](https://developer.greenlake.hpe.com/docs/greenlake/guides/public/frequently_asked_questions/webhook_faq). You can allowlist them at the proxy, in addition to signature verification. The list can change, so signature verification remains the primary control.
+
+---
+
 # Production checklist
 
 Before using the Bridge for production delivery, confirm:
@@ -852,6 +890,7 @@ Before using the Bridge for production delivery, confirm:
 - [ ] a valid CA-signed certificate is installed
 - [ ] certificate renewal is automated
 - [ ] `COM_SHARED_SECRET` is configured
+- [ ] if GreenLake webhooks are used: `GLP_WEBHOOK_SECRET` matches the GreenLake webhook secret, the proxy forwards `/glp/webhook`, and audit-log subscriptions are filtered
 - [ ] secrets use `*_FILE` or another secret-management mechanism
 - [ ] `DELIVERY_MODE=spool`
 - [ ] `/data` is mounted on persistent storage
@@ -882,7 +921,8 @@ com-event-bridge/
 │
 ├── deploy/
 │   ├── nginx/
-│   │   └── com-event-bridge.conf
+│   │   ├── com-event-bridge.conf          # host-installed nginx
+│   │   └── com-event-bridge-compose.conf  # docker-compose.yml
 │   └── systemd/
 │       └── com-event-bridge.service
 │

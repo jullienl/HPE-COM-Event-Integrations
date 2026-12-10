@@ -1,6 +1,8 @@
 # COM Event Relay
 
-A cloud-hosted webhook relay for **HPE Compute Ops Management (COM)** that securely receives COM events, stores them in a durable Azure or AWS queue, and lets you run an **outbound-only on-premises shim** that delivers them to internal ITSM, ITOM, SIEM, ChatOps, incident-response, and observability platforms — **without opening inbound network ports into your environment**.
+A cloud-hosted webhook relay for **HPE Compute Ops Management (COM)** and **HPE GreenLake platform** events that securely receives them, stores them in a durable Azure or AWS queue, and lets you run an **outbound-only on-premises shim** that delivers them to internal ITSM, ITOM, SIEM, ChatOps, incident-response, and observability platforms — **without opening inbound network ports into your environment**.
+
+The Relay exposes one webhook path per source: `/com/webhook` for COM and `/glp/webhook` for GreenLake. Each path uses its own authentication and is enabled by its own secret, so one Relay can serve COM, GreenLake, or both. See [Register the webhook in COM](#register-the-webhook-in-com) and [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake).
 
 Use this deployment model when you want the public webhook edge hosted in Azure or AWS while keeping the internal target private.
 
@@ -18,10 +20,10 @@ Cloud mappings:
 
 ```text
 Azure:
-COM -> Azure Container Apps -> Azure Service Bus -> Shim -> Target
+COM / GreenLake -> Azure Container Apps -> Azure Service Bus -> Shim -> Target
 
 AWS:
-COM -> AWS App Runner -> Amazon SQS -> Shim -> Target
+COM / GreenLake -> AWS App Runner -> Amazon SQS -> Shim -> Target
 ```
 
 Your on-premises network remains outbound-only:
@@ -34,7 +36,7 @@ Your network
     +--> outbound to target platform
 ```
 
-No inbound connection from COM into your environment is required.
+No inbound connection from COM or GreenLake into your environment is required.
 
 ---
 
@@ -58,6 +60,7 @@ No inbound connection from COM into your environment is required.
 - [Secrets management](#secrets-management)
 - [Observability](#observability)
 - [Register the webhook in COM](#register-the-webhook-in-com)
+- [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake)
 - [Production checklist](#production-checklist)
 - [Project layout](#project-layout)
 - [Relationship to com-event-core](#relationship-to-com-event-core)
@@ -506,8 +509,12 @@ The Relay exposes:
 |---|---|
 | `GET /com/webhook` | COM verification handshake |
 | `POST /com/webhook` | COM event receiver |
+| `OPTIONS /glp/webhook` | HPE GreenLake rate-limit preflight |
+| `POST /glp/webhook` | HPE GreenLake verification challenge and event receiver |
 | `GET /healthz` | Process liveness |
 | `GET /readyz` | Readiness including queue publisher availability |
+
+Each webhook path is enabled by its own secret (see [Configuration](#configuration)). A path whose secret is not configured answers `404`.
 
 Typical responses:
 
@@ -515,7 +522,7 @@ Typical responses:
 |---|---|
 | Valid verification challenge | `200` |
 | Valid event successfully queued | `202` |
-| Invalid shared secret | `401` |
+| Invalid shared secret (COM) or signature (GreenLake) | `401` |
 | Request body too large | `413` |
 | Malformed JSON | `400` |
 | Queue enqueue failure | `503` |
@@ -593,8 +600,11 @@ Configuration is split by ownership.
 
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
-| `COM_SHARED_SECRET` | Yes | — | Secret expected from COM |
-| `SHARED_SECRET_HEADER` | No | `x-shim-secret` | Header carrying the shared secret |
+| `COM_SHARED_SECRET` | One of the two secrets | — | Secret expected from COM. Enables `/com/webhook` |
+| `GLP_WEBHOOK_SECRET` | One of the two secrets | — | HPE GreenLake webhook secret. Enables `/glp/webhook` |
+| `GLP_WEBHOOK_SECRET_2` | No | — | Optional extra secret accepted for event signatures only (not the verification challenge). Rarely needed; see [Rotate the GreenLake secret without downtime](#rotate-the-greenlake-secret-without-downtime) |
+| `GLP_ALLOWED_RATE` | No | unset | `WebHook-Allowed-Rate` returned to GreenLake: events per minute, or `*`. Unset lets GreenLake use its default. See [Rate limit negotiation](#rate-limit-negotiation-options-preflight) |
+| `SHARED_SECRET_HEADER` | No | `x-shim-secret` | Header carrying the COM shared secret |
 | `MAX_BODY_BYTES` | No | `262144` | Maximum accepted webhook body (256 KB) |
 | `QUEUE_BACKEND` | No | `servicebus` | Queue backend: `servicebus` or `sqs` |
 | `SERVICE_BUS_CONNECTION` | servicebus path | — | Service Bus publisher connection if not using identity |
@@ -603,6 +613,8 @@ Configuration is split by ownership.
 | `AWS_REGION` | sqs path | — | AWS region |
 
 Where possible, prefer **cloud workload identity** — an Azure Managed Identity or an AWS IAM role attached to the running service — over static connection strings or access keys. The platform issues short-lived, auto-rotating tokens, so there is no long-lived queue secret to store, protect, or leak. Grant the identity least privilege on the one queue (`Send` for the Relay, `Listen` for the Shim). Fall back to a stored connection string / access key (via `SERVICE_BUS_CONNECTION` or AWS keys) only where workload identity is not available, such as local development.
+
+Set `COM_SHARED_SECRET`, `GLP_WEBHOOK_SECRET`, or both. The Relay refuses to start when neither is configured.
 
 ---
 
@@ -702,6 +714,7 @@ Examples:
 
 ```text
 COM_SHARED_SECRET_FILE=/run/secrets/com_shared_secret
+GLP_WEBHOOK_SECRET_FILE=/run/secrets/glp_webhook_secret
 SERVICE_BUS_CONNECTION_FILE=/run/secrets/service_bus_connection
 ```
 
@@ -836,6 +849,130 @@ see:
 
 ---
 
+# Register a webhook in HPE GreenLake
+
+The Relay also receives **HPE GreenLake platform** webhooks, such as audit logs and expiring subscriptions, on a separate path:
+
+```text
+https://com-relay.example.com/glp/webhook
+```
+
+The GreenLake path is enabled by `GLP_WEBHOOK_SECRET`. One Relay can serve COM and GreenLake at the same time, or GreenLake only. The Bridge supports the same GreenLake path.
+
+## How the Relay authenticates GreenLake
+
+GreenLake uses a different contract from COM:
+
+| Step | What GreenLake sends | What the Relay does |
+|---|---|---|
+| Verification | A CloudEvent of type `com.hpe.greenlake.events.v1beta1.webhooks.verification` with `data.challengeRequest` | Answers `200 {"verification": "<HMAC-SHA256(secret, challengeRequest)>"}` |
+| Each event | Header `HPE-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw body | Verifies the signature before queuing. A missing or wrong signature gets `401` |
+| Secret rotation | A second header, `hpe-webhook-signature2`, while the webhook holds two secrets | Accepts the event when either signature matches. See [Rotate the GreenLake secret without downtime](#rotate-the-greenlake-secret-without-downtime) |
+| Rate negotiation | `OPTIONS` with `WebHook-Request-Origin` | Answers `200`, with `WebHook-Allowed-Rate` when `GLP_ALLOWED_RATE` is set |
+
+The Relay queues each signed event unchanged. The Shim maps it to a `CanonicalEvent`.
+
+## Rate limit negotiation (`OPTIONS` preflight)
+
+GreenLake lets the receiving endpoint decide how many events per minute it can accept. Before delivering events, and again when the webhook is updated, tested, or health-checked, GreenLake sends an `OPTIONS` request to the webhook URL with the header `WebHook-Request-Origin: https://common.cloud.hpe.com`. The answer tells GreenLake the maximum delivery rate, and GreenLake never sends faster than that.
+
+The Relay answers `200` with:
+
+- `WebHook-Allowed-Origin`, echoing GreenLake's origin, as the CloudEvents webhook specification requires.
+- `WebHook-Allowed-Rate`, only when `GLP_ALLOWED_RATE` is set: a positive number of events per minute, or `*` for unlimited.
+
+Leave `GLP_ALLOWED_RATE` unset in most cases. GreenLake then applies its own default rate, and the queue behind the Relay absorbs bursts anyway. Set a value only when something downstream must be protected from bursts, for example a Bridge in `sync` mode that forwards each event inline to a slow target. A rate limit only slows delivery down; no event is dropped.
+
+## Rotate the GreenLake secret without downtime
+
+GreenLake signs every event with the webhook secret, and the Relay rejects any event whose signature it cannot verify with `401`, which **disables the webhook immediately**. With a single secret, changing it creates a gap: between the moment you change it in GreenLake and the moment the Relay has the new value, events are signed with a secret the Relay does not know, and the first one disables the webhook.
+
+To avoid that gap, a GreenLake webhook can hold two secrets. GreenLake then signs each event twice and sends both signatures, in `HPE-Webhook-Signature` and `hpe-webhook-signature2`. The Relay accepts an event when either signature matches its secret.
+
+GreenLake also re-runs the verification challenge every time the webhook is edited. The Relay answers the challenge with `GLP_WEBHOOK_SECRET` only, so that variable must always hold the secret GreenLake currently uses as its **primary**.
+
+Rotation procedure, with the [HPE Compute Ops Management PowerShell library](https://github.com/jullienl/HPE-COM-PowerShell-Library):
+
+```powershell
+$NewSecret = Read-Host -AsSecureString "New GreenLake webhook secret"
+
+# 1. Add the new secret as the second secret. GreenLake now signs every event
+#    with both secrets; the Relay still verifies them with the current secret.
+Set-HPEGLWebhook -Name "COM Event Relay" -SecondarySecret $NewSecret
+
+# 2. On the Relay, set GLP_WEBHOOK_SECRET to the new secret and restart it.
+#    Events still carry both signatures, so the new secret verifies them.
+
+# 3. Make the new secret the primary and remove the second one. GreenLake
+#    re-verifies the webhook with the new primary, which the Relay now has.
+Set-HPEGLWebhook -Name "COM Event Relay" -Secret $NewSecret -SecondarySecret ([securestring]::new())
+```
+
+Each step keeps at least one signature the Relay can verify, and every re-verification uses a primary secret the Relay already knows.
+
+`GLP_WEBHOOK_SECRET_2` is optional. It adds a second secret that the Relay accepts for **event signatures only**, never for the verification challenge. Use it only when the new secret must be accepted before GreenLake sends it, for example when several Relay instances are updated one by one. Remove it once the rotation is complete. It is not a way to serve several webhooks with different secrets: every GreenLake webhook that points at the same Relay must use the same secret.
+
+## GreenLake delivery rules
+
+GreenLake handles failures differently from COM, so read the Relay's responses accordingly:
+
+- GreenLake **retries** a failed event up to 20 times over 12 hours, then drops it. A Relay `503` (queue unavailable) is retried.
+- A `3xx`, a `500`, or any `4xx`/`5xx` that GreenLake does not list as retryable **disables the webhook immediately**. This includes `401`: a wrong secret on the Relay disables the webhook on the first event. Check the secret before registering the webhook.
+- The verification challenge allows three attempts within about 10 seconds.
+
+See the [GreenLake webhooks documentation](https://developer.greenlake.hpe.com/docs/greenlake/services/event/public/webhooks) for the full status-code table.
+
+## Register the webhook
+
+Register the webhook in **Manage Workspace → Automations → Webhooks** in the GreenLake console, or with the [HPE Compute Ops Management PowerShell library](https://github.com/jullienl/HPE-COM-PowerShell-Library):
+
+```powershell
+$Secret = Read-Host -AsSecureString "GreenLake webhook secret"
+New-HPEGLWebhook -Name "COM Event Relay" `
+  -Destination "https://com-relay.example.com/glp/webhook" `
+  -Secret $Secret `
+  -AuthenticationType "No authentication"
+```
+
+Use the same value as the Relay's `GLP_WEBHOOK_SECRET`. The webhook moves from `PENDING` to `ACTIVE` once the Relay answers the verification challenge.
+
+Then subscribe the webhook to event types, for example:
+
+```powershell
+Add-HPEGLWebhookSubscription -WebhookName "COM Event Relay" `
+  -EventType "Expiring subscriptions"
+```
+
+A webhook can have up to five subscriptions, and a workspace up to five webhooks.
+
+## Filter audit logs at the source
+
+Audit logs are **high volume**. A single sign-in produces several records, for example workspace loading (`customer_management`) and session creation (`session_management`), and a sign-out produces a `user_management` record. Subscribing to every audit log quickly floods chat channels and log indexes.
+
+Filter in GreenLake, so unwanted records are never sent. Add an `-EventFilter` on the audit-log category:
+
+```powershell
+Add-HPEGLWebhookSubscription -WebhookName "COM Event Relay" `
+  -EventType "Audit log created" `
+  -EventFilter "category eq 'user_management'"
+```
+
+The filter applies to the `category` field of the audit record, written without a `data/` prefix. Categories observed in audit events include `user_management`, `customer_management`, `session_management` and `unified_eventing`.
+
+A subscription cannot be edited. To change its filter, remove it with `Remove-HPEGLWebhookSubscription` and add it again.
+
+After creating or changing a filter, verify it: sign out of GreenLake and back in, and check that only the expected categories reach your targets.
+
+## How GreenLake events are delivered
+
+- Each GreenLake event becomes **one informational event** (severity `normal`). GreenLake events are one-off facts, so there is never a matching `clear`.
+- An audit record's title is its description, for example `User … logged out`. The resource is the workspace name.
+- De-duplication uses the CloudEvent `id`, so a GreenLake retry of the same event is not delivered twice.
+- Send GreenLake events to chat, log or SIEM targets, such as Slack, Teams, Splunk, Sentinel, Elastic, Datadog or `webhook`. Ticketing and paging targets would open an item for every event, and nothing would ever close it.
+- Audit records contain **personal data**: the user name, and often the client IP address. Check your data-handling requirements before forwarding them.
+
+---
+
 # Production checklist
 
 Before production use, confirm:
@@ -843,6 +980,7 @@ Before production use, confirm:
 - [ ] Relay public URL is reachable from COM
 - [ ] Relay TLS is valid
 - [ ] `COM_SHARED_SECRET` is configured securely
+- [ ] if GreenLake webhooks are used: `GLP_WEBHOOK_SECRET` matches the GreenLake webhook secret, and audit-log subscriptions are filtered
 - [ ] `/healthz` is monitored
 - [ ] `/readyz` is monitored
 - [ ] queue publish failures are alerted

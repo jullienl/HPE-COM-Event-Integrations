@@ -1,11 +1,13 @@
 """
 COM event bridge — single-box, on-prem, no queue, no cloud.
 
-Folds the whole COM -> target path into ONE process:
+Folds the whole COM / HPE GreenLake -> target path into ONE process:
 
-  1. Answers the COM verification handshake (echoes the challenge token).
-  2. Authenticates events via a shared-secret header (only COM knows it).
-  3. Normalises the COM payload into a CanonicalEvent.
+  1. Answers the verification handshake: COM on /com/webhook (echoes the
+     challenge token), HPE GreenLake on /glp/webhook (HMAC of the challenge).
+  2. Authenticates events: COM via a shared-secret header, GreenLake via the
+     HPE-Webhook-Signature HMAC over the raw body.
+  3. Normalises the payload into a CanonicalEvent.
   4. Delivers it to the selected TARGETS adapter(s), either:
        - DELIVERY_MODE=spool (default): persist to a local on-disk spool, ack COM
                                with 202 immediately, and let a background worker
@@ -51,6 +53,7 @@ from com_event_core import (
     get_secret,
     normalize,
 )
+from com_event_core import glp
 from core.spool import SpoolFull, SpoolStore, SpoolWorker
 
 
@@ -65,7 +68,7 @@ class JsonLogFormatter(logging.Formatter):
             "logger": record.name,
             "msg": record.getMessage(),
         }
-        for key in ("event_id", "event_type", "status", "bytes", "mode"):
+        for key in ("event_id", "event_type", "platform", "status", "bytes", "mode"):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         return json.dumps(payload)
@@ -77,7 +80,16 @@ logging.basicConfig(level=logging.INFO, handlers=[_handler], force=True)
 log = logging.getLogger("com-event-bridge")
 
 # --- Config (fail fast if anything mandatory is missing) -----------------
-COM_SECRET = get_secret("COM_SHARED_SECRET")
+# Each webhook source is enabled by its secret; at least one must be configured.
+COM_SECRET = get_secret("COM_SHARED_SECRET", required=False) or None
+GLP_SECRETS = [s for s in (get_secret("GLP_WEBHOOK_SECRET", required=False),
+                           get_secret("GLP_WEBHOOK_SECRET_2", required=False)) if s]
+if not COM_SECRET and not GLP_SECRETS:
+    raise RuntimeError(
+        "No webhook source configured: set COM_SHARED_SECRET and/or GLP_WEBHOOK_SECRET "
+        "(or their _FILE forms)."
+    )
+GLP_ALLOWED_RATE = glp.parse_allowed_rate(os.environ.get("GLP_ALLOWED_RATE"))
 SECRET_HEADER = os.environ.get("SHARED_SECRET_HEADER", "x-shim-secret").lower()
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", str(256 * 1024)))  # 256 KB
 DELIVERY_MODE = os.environ.get("DELIVERY_MODE", "spool").strip().lower()  # spool | sync
@@ -173,6 +185,9 @@ def readiness():
 
 @app.api_route("/com/webhook", methods=["GET", "POST"])
 async def webhook(request: Request):
+    if not COM_SECRET:
+        raise HTTPException(status_code=404, detail="COM webhooks not enabled")
+
     # 1) Handshake — respond with the exact body/content-type COM expects.
     challenge = request.headers.get(CHALLENGE_HEADER)
     if challenge is not None:
@@ -215,31 +230,113 @@ async def webhook(request: Request):
     return _forward_sync(payload, event_type)
 
 
-def _forward_sync(payload: dict, event_type: str) -> Response:
+# --- HPE GreenLake (GLP) webhooks -----------------------------------------
+# GLP status rules differ from COM: 3xx, 500 and any 4xx/5xx outside
+# {404, 413, 415, 425, 429, 502, 503, 504} DISABLE the webhook instantly, while
+# the listed ones are retried (up to 20 times / 12h). So transient failures
+# must be 503, never 500, and 401 is reserved for a genuinely bad signature.
+
+@app.options("/glp/webhook")
+async def glp_preflight(request: Request):
+    if not GLP_SECRETS:
+        raise HTTPException(status_code=404, detail="GreenLake webhooks not enabled")
+    headers = {
+        "Allow": "POST, OPTIONS",
+        "WebHook-Allowed-Origin": request.headers.get("webhook-request-origin", "*"),
+    }
+    if GLP_ALLOWED_RATE:
+        headers["WebHook-Allowed-Rate"] = GLP_ALLOWED_RATE
+    return Response(status_code=200, headers=headers)
+
+
+@app.post("/glp/webhook")
+async def glp_webhook(request: Request):
+    if not GLP_SECRETS:
+        raise HTTPException(status_code=404, detail="GreenLake webhooks not enabled")
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None and content_length.isdigit() and int(content_length) > MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="payload too large")
+    body = await request.body()
+    if len(body) > MAX_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="payload too large")
+
+    signatures = [request.headers.get(h) for h in glp.SIGNATURE_HEADERS]
+    signed = any(signatures)
+    if signed and not glp.verify_signature(body, signatures, GLP_SECRETS):
+        log.warning("rejected GLP event: invalid signature",
+                    extra={"platform": "glp", "status": 401})
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    try:
+        payload = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        payload = None
+    if not isinstance(payload, dict):
+        log.warning("rejected GLP request: body is not a JSON object",
+                    extra={"platform": "glp", "status": 400})
+        raise HTTPException(status_code=400, detail="expected a CloudEvent JSON object")
+
+    event_type = str(payload.get("type") or "unknown")
+    event_id = str(payload.get("id") or "")
+
+    # 1) Verification challenge: answer with HMAC(secret, token), fast.
+    if event_type == glp.VERIFICATION_TYPE:
+        data = payload.get("data")
+        token = data.get("challengeRequest") if isinstance(data, dict) else None
+        if not glp.is_valid_challenge_token(token):
+            log.warning("rejected GLP challenge: malformed token",
+                        extra={"platform": "glp", "event_id": event_id, "status": 400})
+            raise HTTPException(status_code=400, detail="invalid challengeRequest")
+        log.info("GLP verification challenge answered",
+                 extra={"platform": "glp", "event_id": event_id, "status": 200})
+        return Response(
+            content=json.dumps({"verification": glp.compute_hmac(GLP_SECRETS[0], token)}),
+            media_type="application/json",
+            status_code=200,
+        )
+
+    # 2) Every real event must be signed.
+    if not signed:
+        log.warning("rejected GLP event: missing signature",
+                    extra={"platform": "glp", "event_type": event_type, "status": 401})
+        raise HTTPException(status_code=401, detail="unauthorized")
+
+    # 3) Deliver according to the configured mode. GLP retries a 503, unlike COM.
+    if DELIVERY_MODE == "spool":
+        return _accept_to_spool(body, event_type, platform="glp")
+    return _forward_sync(payload, event_type, platform="glp")
+
+
+def _forward_sync(payload: dict, event_type: str, platform: str = "com") -> Response:
     """Inline delivery (best-effort): forward now. On failure we return 503, but
     COM is fire-and-forget and will NOT resend — the event is lost. A persistently
     down target also means repeated 5xx, and 10 consecutive webhook failures
     DISABLE the webhook in COM (stopping all delivery). Use spool mode if either
     is unacceptable. With multiple targets, each is delivered independently; a
     target that already succeeded is not re-sent, but a failure here is not
-    retried (best-effort), so that target's copy is lost."""
+    retried (best-effort), so that target's copy is lost. GreenLake does retry a
+    503 (up to 20 times / 12h), and dedup on the CloudEvent id suppresses targets
+    that already received it."""
     events = normalize(payload)
     event_id = events[0].event_id if events else "unknown"
 
     try:
         deliver_events(events, adapters, dedup)
     except Exception:
-        log.exception("forward failed; returning 503 (COM does not retry — event lost)",
-                      extra={"event_id": event_id, "status": 503, "mode": "sync"})
+        consequence = "GreenLake will retry" if platform == "glp" else "COM does not retry — event lost"
+        log.exception("forward failed; returning 503 (%s)", consequence,
+                      extra={"event_id": event_id, "platform": platform,
+                             "status": 503, "mode": "sync"})
         raise HTTPException(status_code=503, detail="target temporarily unavailable")
 
     log.info("event forwarded",
-             extra={"event_id": event_id, "event_type": event_type,
+             extra={"event_id": event_id, "event_type": event_type, "platform": platform,
                     "status": 202, "mode": "sync"})
     return Response(status_code=202, headers={"x-bridge-event-id": event_id})
 
 
-def _accept_to_spool(body: bytes, event_type: str) -> Response:
+def _accept_to_spool(body: bytes, event_type: str, platform: str = "com") -> Response:
     """Durable delivery: persist and ack immediately; the worker drains + retries.
 
     If the normal spool is over budget, use the bounded overflow lane and deliver
@@ -247,29 +344,28 @@ def _accept_to_spool(body: bytes, event_type: str) -> Response:
     full or unavailable, because COM does not resend failed webhook deliveries.
     """
     assert spool is not None  # created in spool mode at startup
+    meta = {"event_type": event_type, "source": "com-event-bridge", "platform": platform}
     try:
-        row_id = spool.put(body, {"event_type": event_type, "source": "com-event-bridge"})
+        row_id = spool.put(body, meta)
     except SpoolFull:
         try:
-            row_id = spool.put_overflow(
-                body, {"event_type": event_type, "source": "com-event-bridge"}
-            )
+            row_id = spool.put_overflow(body, meta)
         except SpoolFull:
+            consequence = "GreenLake will retry" if platform == "glp" else "COM does not retry, event dropped"
             log.error(
-                "spool and overflow lane full; returning 503 "
-                "(COM does not retry, event dropped)",
-                extra={"status": 503, "mode": "spool"},
+                "spool and overflow lane full; returning 503 (%s)", consequence,
+                extra={"platform": platform, "status": 503, "mode": "spool"},
             )
             raise HTTPException(status_code=503, detail="spool and overflow lanes full")
 
         log.warning(
             "normal spool full; event accepted in overflow lane without enrichment",
-            extra={"event_type": event_type, "bytes": len(body),
+            extra={"event_type": event_type, "platform": platform, "bytes": len(body),
                    "status": 202, "mode": "overflow"},
         )
         return Response(status_code=202, headers={"x-bridge-event-id": str(row_id)})
 
     log.info("event spooled",
-             extra={"event_type": event_type, "bytes": len(body),
+             extra={"event_type": event_type, "platform": platform, "bytes": len(body),
                     "status": 202, "mode": "spool"})
     return Response(status_code=202, headers={"x-bridge-event-id": str(row_id)})

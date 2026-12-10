@@ -42,7 +42,7 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./deploy/nginx/com-event-bridge.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/com-event-bridge-compose.conf:/etc/nginx/conf.d/default.conf:ro
       - certbot-etc:/etc/letsencrypt:ro
       - certbot-www:/var/www/certbot:ro
     restart: unless-stopped

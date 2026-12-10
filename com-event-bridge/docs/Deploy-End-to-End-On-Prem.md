@@ -24,7 +24,7 @@ COM   ──webhook──►   [ nginx :443 (TLS) ]  ──►  [ BRIDGE :8080 ]
 
 | Piece | Role |
 |-------|------|
-| **nginx** (`:80`/`:443`) | Public TLS edge: terminates HTTPS with a CA-signed cert, rate-limits, proxies to the bridge on `127.0.0.1:8080`. |
+| **nginx** (`:80`/`:443`) | Public TLS edge: terminates HTTPS with a CA-signed cert, rate-limits, proxies to the bridge (`bridge:8080` in the Compose stack, `127.0.0.1:8080` with nginx on the host). |
 | **certbot** | Issues + auto-renews the Let's Encrypt certificate (or bring your own corporate CA). |
 | **bridge** (`:8080`, internal) | Answers COM's handshake, validates the shared secret, normalises the event, and delivers it — persisting events locally and retrying while spool capacity is available. |
 | **spool + dedup** (`/data`) | On-disk SQLite buffer (durable) + de-dup store, on a mounted volume. |
@@ -125,7 +125,7 @@ Quick command path:
 # From a checkout containing com-event-bridge/docker-compose.yml.
 cd com-event-bridge
 cp bridge/.env.example bridge/.env
-# Edit bridge/.env and deploy/nginx/com-event-bridge.conf with your values.
+# Edit bridge/.env and deploy/nginx/com-event-bridge-compose.conf with your values.
 
 docker compose -f docker-compose.yml -f docker-compose.bootstrap.yml up -d nginx
 docker compose run --rm --entrypoint certbot certbot certonly \
@@ -149,7 +149,8 @@ actions in detail.
 Use this path when nginx, Caddy, an enterprise load balancer, or another
 TLS-terminating reverse proxy already owns the public hostname and certificate.
 This runs only the published Bridge image. The reverse proxy must forward
-`/com/webhook` and the health endpoints to `127.0.0.1:8080`.
+`/com/webhook` and the health endpoints to `127.0.0.1:8080`, plus `/glp/webhook`
+if the Bridge also receives HPE GreenLake events.
 
 Create a host configuration file such as `/etc/com-event-bridge/bridge.env`
 using the settings in [step 3](#3-configure-the-bridge), then run:
@@ -190,8 +191,9 @@ HTTPS with a valid certificate. Before deploying:
    [GreenLake webhooks FAQ → source IPs](https://developer.greenlake.hpe.com/docs/greenlake/guides/public/frequently_asked_questions/webhook_faq).
 3. **Open outbound `443`** to your target (`api.github.com` here).
 
-> Everything else stays closed — the bridge app itself binds `127.0.0.1:8080` and
-> is only reachable through nginx.
+> Everything else stays closed — the bridge app is not published on a public port
+> (internal to the Compose network, or bound to `127.0.0.1:8080` with Docker Run)
+> and is only reachable through nginx.
 
 ---
 
@@ -296,12 +298,13 @@ The [docker-compose.yml](../docker-compose.yml) stack runs three services:
 the `bridge-data` volume mounted at `/data`.
 
 **1. Set your hostname in the nginx config.** Edit
-[deploy/nginx/com-event-bridge.conf](../deploy/nginx/com-event-bridge.conf) and
+[deploy/nginx/com-event-bridge-compose.conf](../deploy/nginx/com-event-bridge-compose.conf) and
 replace every `com-bridge.example.com` with your DNS name (the `server_name` and
-the two `ssl_certificate*` paths):
+the two `ssl_certificate*` paths). This is the Compose variant: it proxies to the
+`bridge` service by name. `com-event-bridge.conf` is for nginx installed on the host.
 
 ```bash
-sed -i 's/com-bridge.example.com/<your-fqdn>/g' deploy/nginx/com-event-bridge.conf
+sed -i 's/com-bridge.example.com/<your-fqdn>/g' deploy/nginx/com-event-bridge-compose.conf
 ```
 
 **2. Issue the first certificate (one-time bootstrap, HTTP-01).** nginx must be up
@@ -378,7 +381,11 @@ HTTPS from anywhere.
 
 ```bash
 curl -s https://<your-fqdn>/healthz     # {"status":"ok"}
-curl -s http://127.0.0.1:8080/readyz    # {"status":"ready"}  (direct to app)
+
+# Direct to the app, bypassing nginx. Compose stack (port not published on the host):
+docker compose exec bridge python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8080/readyz').read().decode())"
+# Docker Run behind your own proxy (Option B):
+curl -s http://127.0.0.1:8080/readyz    # {"status":"ready"}
 ```
 
 **Handshake** — COM proves it owns the endpoint via a `GET` with a challenge
@@ -707,7 +714,7 @@ Handy commands:
 docker compose logs bridge --follow
 
 # Is the app ready? (spool worker alive)
-curl -s http://127.0.0.1:8080/readyz
+docker compose exec bridge python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8080/readyz').read().decode())"
 
 # How much local state is stored? This is a disk-usage check, not a database query.
 docker compose exec bridge sh -c 'du -h /data/spool.db /data/dedup.db 2>/dev/null || true'
