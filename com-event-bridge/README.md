@@ -4,7 +4,7 @@ A single-box, on-premises webhook bridge for **HPE Compute Ops Management (COM)*
 
 Use this deployment model when you can expose a public HTTPS endpoint that COM can reach and want the smallest infrastructure footprint.
 
-> **Event sources:** the Bridge receives **COM** events on `/com/webhook` and **HPE GreenLake platform** events, such as audit logs and expiring subscriptions, on `/glp/webhook`. Each path is enabled by its own secret, so one Bridge can serve COM, GreenLake, or both. See [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake).
+> **Event sources:** the Bridge receives **COM** events on `/com/webhook` and **HPE GreenLake platform** events, such as audit logs and expiring subscriptions, on `/glp/webhook`. Each path is enabled by its own secret, so one Bridge can serve COM, GreenLake, or both. See [COM and GreenLake webhook contracts](#com-and-greenlake-webhook-contracts) for how they differ, and [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake).
 
 > **Reference implementation**
 >
@@ -44,6 +44,7 @@ The Bridge is the **single-box alternative** to [`com-event-relay`](../com-event
 - [Configuration](#configuration)
 - [Target adapters](#target-adapters)
 - [Secrets management](#secrets-management)
+- [COM and GreenLake webhook contracts](#com-and-greenlake-webhook-contracts)
 - [Register the webhook in COM](#register-the-webhook-in-com)
 - [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake)
 - [Production checklist](#production-checklist)
@@ -828,6 +829,28 @@ COM_SHARED_SECRET_FILE=/run/com-bridge/com_shared_secret
 ```
 
 The same pattern can be used with Kubernetes secret projections and CSI drivers.
+
+---
+
+# COM and GreenLake webhook contracts
+
+COM and HPE GreenLake use different webhook contracts. The Bridge handles both, and after authentication both feed the same normalization, de-duplication and delivery pipeline.
+
+| | COM | HPE GreenLake |
+|---|---|---|
+| Path | `/com/webhook` | `/glp/webhook` |
+| Enabled by | `COM_SHARED_SECRET` | `GLP_WEBHOOK_SECRET` |
+| Payload | COM resource JSON: a full server snapshot or an alert | CloudEvent (`id`, `type`, `source`, `data`) |
+| Activation handshake | `GET` with `x-compute-ops-mgmt-verification-challenge`; the Bridge echoes the token | Verification CloudEvent with `data.challengeRequest`; the Bridge answers its HMAC-SHA256 with the secret |
+| Event authentication | Static shared secret in a header (default `x-shim-secret`, set by `SHARED_SECRET_HEADER`). COM does not sign the payload | `HPE-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw body |
+| Secret rotation | One secret at a time: update the COM webhook header and `COM_SHARED_SECRET` together | Two secrets during rotation (`hpe-webhook-signature2`), with no downtime |
+| Rate negotiation | None | `OPTIONS` preflight, answered with `GLP_ALLOWED_RATE` |
+| Retries | None: one `POST` per event, and a failed event is lost | Up to 20 times over 12 hours for retryable codes such as `503` |
+| What disables the webhook | 10 consecutive failures (about 5 failures in the last 10 shows `WARNING`). A user must re-enable it | Immediately, on a `3xx`, a `500` or any non-retryable `4xx`/`5xx`, including `401` |
+| Event lifecycle | Raise and clear: a clear closes the matching ticket | Informational only: never a clear |
+| De-duplication key | Correlation key, action and severity, within `DEDUP_TTL_SECONDS` | CloudEvent `id` |
+
+In both cases, acknowledge fast and deliver asynchronously: use `spool` mode on the Bridge, or the Relay and its queue.
 
 ---
 

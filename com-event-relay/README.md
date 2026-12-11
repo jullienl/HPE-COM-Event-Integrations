@@ -2,7 +2,7 @@
 
 A cloud-hosted webhook relay for **HPE Compute Ops Management (COM)** and **HPE GreenLake platform** events that securely receives them, stores them in a durable Azure or AWS queue, and lets you run an **outbound-only on-premises shim** that delivers them to internal ITSM, ITOM, SIEM, ChatOps, incident-response, and observability platforms — **without opening inbound network ports into your environment**.
 
-The Relay exposes one webhook path per source: `/com/webhook` for COM and `/glp/webhook` for GreenLake. Each path uses its own authentication and is enabled by its own secret, so one Relay can serve COM, GreenLake, or both. See [Register the webhook in COM](#register-the-webhook-in-com) and [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake).
+The Relay exposes one webhook path per source: `/com/webhook` for COM and `/glp/webhook` for GreenLake. Each path uses its own authentication and is enabled by its own secret, so one Relay can serve COM, GreenLake, or both. See [COM and GreenLake webhook contracts](#com-and-greenlake-webhook-contracts) for how they differ, then [Register the webhook in COM](#register-the-webhook-in-com) and [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake).
 
 Use this deployment model when you want the public webhook edge hosted in Azure or AWS while keeping the internal target private.
 
@@ -59,6 +59,7 @@ No inbound connection from COM or GreenLake into your environment is required.
 - [Target adapters](#target-adapters)
 - [Secrets management](#secrets-management)
 - [Observability](#observability)
+- [COM and GreenLake webhook contracts](#com-and-greenlake-webhook-contracts)
 - [Register the webhook in COM](#register-the-webhook-in-com)
 - [Register a webhook in HPE GreenLake](#register-a-webhook-in-hpe-greenlake)
 - [Production checklist](#production-checklist)
@@ -801,6 +802,28 @@ Monitor:
 - message processing latency
 
 Structured JSON logging is recommended so Relay and Shim logs can be correlated using relay/event metadata.
+
+---
+
+# COM and GreenLake webhook contracts
+
+COM and HPE GreenLake use different webhook contracts. The Relay handles both, and after authentication both feed the same normalization, de-duplication and delivery pipeline.
+
+| | COM | HPE GreenLake |
+|---|---|---|
+| Path | `/com/webhook` | `/glp/webhook` |
+| Enabled by | `COM_SHARED_SECRET` | `GLP_WEBHOOK_SECRET` |
+| Payload | COM resource JSON: a full server snapshot or an alert | CloudEvent (`id`, `type`, `source`, `data`) |
+| Activation handshake | `GET` with `x-compute-ops-mgmt-verification-challenge`; the Relay echoes the token | Verification CloudEvent with `data.challengeRequest`; the Relay answers its HMAC-SHA256 with the secret |
+| Event authentication | Static shared secret in a header (default `x-shim-secret`, set by `SHARED_SECRET_HEADER`). COM does not sign the payload | `HPE-Webhook-Signature: sha256=<hex>`, the HMAC-SHA256 of the raw body |
+| Secret rotation | One secret at a time: update the COM webhook header and `COM_SHARED_SECRET` together | Two secrets during rotation (`hpe-webhook-signature2`), with no downtime |
+| Rate negotiation | None | `OPTIONS` preflight, answered with `GLP_ALLOWED_RATE` |
+| Retries | None: one `POST` per event, and a failed event is lost | Up to 20 times over 12 hours for retryable codes such as `503` |
+| What disables the webhook | 10 consecutive failures (about 5 failures in the last 10 shows `WARNING`). A user must re-enable it | Immediately, on a `3xx`, a `500` or any non-retryable `4xx`/`5xx`, including `401` |
+| Event lifecycle | Raise and clear: a clear closes the matching ticket | Informational only: never a clear |
+| De-duplication key | Correlation key, action and severity, within `DEDUP_TTL_SECONDS` | CloudEvent `id` |
+
+In both cases, acknowledge fast and deliver asynchronously: use `spool` mode on the Bridge, or the Relay and its queue.
 
 ---
 
