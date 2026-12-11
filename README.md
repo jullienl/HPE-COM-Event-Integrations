@@ -438,6 +438,8 @@ Any service implementing that contract can be used instead.
 
 The report keeps **observed facts**, the specific signals found in the data, separate from **hypothesis**: it proposes a likely root cause, assesses its own confidence in that cause, and recommends further diagnostic checks and concrete remediation actions, without presenting an unverified guess as a definitive conclusion. Intelligent, event-driven operations, not just event forwarding.
 
+AI enrichment applies to COM server and alert events only. HPE GreenLake events (audit logs, expiring subscriptions) are informational and carry no server to diagnose, so they are always delivered without analysis.
+
 <img src="docs/images/ai-analysis-diagram.png" alt="AI-assisted incident investigation and enrichment" />
 
 ### How the analysis is built

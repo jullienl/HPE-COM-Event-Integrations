@@ -858,6 +858,11 @@ supplied data and say so plainly when data is missing. See
 [The analyzer contract](#the-analyzer-contract) for the exact fields, and
 [agents.py](https://github.com/jullienl/ai-gateway/blob/main/agents.py) for the prompt that produces them.
 
+AI enrichment applies to COM server and alert events only. HPE GreenLake events
+(audit logs, expiring subscriptions) are informational and carry no server to
+diagnose, so the `ilo_ai` and `hpe_advisories` enrichers skip them and they are
+always delivered without analysis.
+
 The primary supported analyzer for this project is the standalone
 [AI Gateway](https://github.com/jullienl/ai-gateway). Deploy its published image
 and follow the [AI Gateway Operator Guide](https://github.com/jullienl/ai-gateway/blob/main/GUIDE.md)
@@ -1301,7 +1306,7 @@ Enrichment runs strictly *after* the event is already durably captured:
 
 | Mechanism | Effect |
 |---|---|
-| `wants()` gating | Skips the analyzer call entirely for clears, sub-threshold severity, and events with no `mgmt_url`, so most events never reach the network call |
+| `wants()` gating | Skips the analyzer call entirely for clears, sub-threshold severity, and events with no `mgmt_url`, so most events never reach the network call. HPE GreenLake events are always skipped: they are normalized as `normal` severity with no `mgmt_url` |
 | `_Cache` (per `correlation_key`, `AI_CACHE_TTL_SECONDS`) | A repeat raise of the same problem reuses the cached result instead of making a new call |
 | `_Budget` circuit breaker (`AI_MAX_ANALYSES_PER_HOUR` / `AI_MAX_ANALYSES_PER_DAY`) | Once tripped, `enrich()` returns immediately without calling the analyzer, at near-zero cost, until the window rolls over |
 | `AI_TIMEOUT` (default `90`) | Bounds the outbound HTTP call itself: a hung analyzer fails after this many seconds rather than blocking the worker forever |
