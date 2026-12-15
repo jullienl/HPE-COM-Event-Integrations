@@ -1,6 +1,6 @@
 # HPE COM Event Integrations
 
-Securely integrate **HPE Compute Ops Management (COM)** and **HPE GreenLake platform** webhook events with **ITSM, ITOM, SIEM, SOAR, ChatOps, incident-response, and observability platforms** such as **HaloITSM**, **Jira Service Management, Splunk, Microsoft Sentinel, OBM, DataDog, Microsoft Teams, Slack, or any webhook-compatible target**.
+Securely integrate **HPE Compute Ops Management (COM)** and **HPE GreenLake platform** webhook events with **ITSM, ITOM, SIEM, SOAR, ChatOps, incident-response, and observability platforms** such as **HaloITSM**, **Jira Service Management, Splunk, Microsoft Sentinel, OBM, DataDog, Microsoft Teams, Slack, Mattermost, or any webhook-compatible target**.
 
 Two event sources are supported:
 
@@ -193,7 +193,7 @@ This keeps the COM contract, de-duplication, correlation, and delivery behavior 
 - Create or update a ticket, incident, or issue in an ITSM or incident-response platform (ServiceNow, Jira, PagerDuty, GitHub, and others) when a COM-managed server becomes unhealthy.
 - Automatically resolve or close that item when COM reports the condition has recovered.
 - Forward COM hardware and server events to a SIEM, ITOM/AIOps, or observability platform (Splunk, OpsRamp, Datadog, Dynatrace, Grafana, and others) for search, correlation, audit, or operational monitoring.
-- Post operational notifications to a ChatOps channel such as Microsoft Teams or Slack.
+- Post operational notifications to a ChatOps channel such as Microsoft Teams, Slack, or Mattermost.
 - Integrate COM with a platform that does not natively understand the COM webhook contract.
 - Deliver COM events to an internal application **without opening inbound firewall ports**.
 - Fan one COM event stream out to several operational systems at once, for example, open a ServiceNow incident, feed the same event to Splunk for audit, and post a Slack notification to the operations channel.
@@ -378,7 +378,7 @@ All target adapters are implemented once in [`com-event-core`](com-event-core/) 
 
 For the full list of supported platforms and their per-adapter details, category, role, authentication, whether COM offers a native integration, how a clear is delivered, and validation status, see the [supported-adapters table in `com-event-core`](com-event-core/README.md#supported-adapters), the single source of truth.
 
-> ⚠️ **Reference implementations.** Every adapter is fully implemented against its target's API: connectivity, field mapping, authentication, and raise/clear handling are all in place. What is still pending for most is **validation against a live product**: the **GitHub**, **Slack**, **Teams**, and **Jira** adapters have been exercised end-to-end against a real target so far (raise *and* clear); the others have not yet been tested against a live instance (standing up every one of these platforms in a lab isn't feasible, and several also require paid licenses). Validate each adapter against your own environment before production use.
+> ⚠️ **Reference implementations.** Every adapter is fully implemented against its target's API: connectivity, field mapping, authentication, and raise/clear handling are all in place. What is still pending for most is **validation against a live product**: the **GitHub**, **Slack**, **Mattermost**, **Teams**, and **Jira** adapters have been exercised end-to-end against a real target so far (raise *and* clear); the others have not yet been tested against a live instance (standing up every one of these platforms in a lab isn't feasible, and several also require paid licenses). Validate each adapter against your own environment before production use.
 >
 > 🙋 Contributions and live-tenant validation feedback are welcome. 
 
@@ -637,7 +637,7 @@ snapshot:
 - De-duplication suppresses the repeated no-op clears for **stateful**
   targets (ServiceNow, Jira, GitHub, and others): they search for an open
   item to close and silently do nothing when none exists.
-- **Post-only chat adapters** (Slack, Teams) have no such lookup: they
+- **Post-only chat adapters** (Slack, Mattermost, Teams) have no such lookup: they
   simply post. So with `SERVER_MONITORS=health,power`, a snapshot with
   critical health but healthy power posts both a critical **health** message
   and a `Resolved` **power** message, on every delivery. This is accurate
@@ -662,7 +662,7 @@ is a supported pattern. It does not, by itself, reduce total message volume
   deployments, each with its own `SERVER_MONITORS` and adapter config, can.
 - **No cross-condition noise in a shared channel.** If each deployment only
   enables the conditions it should alert on, a post-only chat adapter (Slack,
-  Teams) never posts a `Resolved` message for a condition nobody asked that
+  Mattermost, Teams) never posts a `Resolved` message for a condition nobody asked that
   channel about.
 - **Isolating AI-enrichment latency.** Enrichment runs serially on a single
   worker thread per deployment; a slow analyzer call triggered by one
