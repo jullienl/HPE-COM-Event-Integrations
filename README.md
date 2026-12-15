@@ -28,6 +28,8 @@ It also brings **AI-assisted incident investigation and remediation** to those d
 
 It ships as **ready-to-run, multi-architecture container images** published to **GitHub Container Registry (GHCR)** and configured entirely through environment variables and secrets: deploy quickly by passing your own parameters, with no code changes and nothing to build first.
 
+> 📖 **New to the project?** Read the introductory blog post, [HPE COM Event Integrations: From HPE GreenLake and COM Events to AI-Assisted Investigation](https://jullienl.github.io/HPE-COM-Event-Integrations/), for a guided overview with worked examples of a COM server incident and an HPE GreenLake event.
+
 
 > **Reference implementation**
 >
@@ -761,6 +763,7 @@ Each flow covers the public receiver, COM webhooks, raise/clear behavior, and ta
 
 ## Reference documentation
 
+- [Introductory blog post](https://jullienl.github.io/HPE-COM-Event-Integrations/): guided overview of the project, its architecture, deployment models and AI-assisted investigation, with worked examples
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): implementation-level architecture and process mapping
 - [`com-event-core/README.md`](com-event-core/README.md): adapter framework and adding new targets
 - [`com-event-relay/README.md`](com-event-relay/README.md): relay/shim architecture and configuration
